@@ -43,6 +43,8 @@ class CandidateField(FrozenModel):
     ref: SemanticRef
     object_ref: SemanticRef
     label: str = Field(min_length=1)
+    # Additional rdfs:label values kept for synonym recall; never a second identity.
+    labels: tuple[str, ...] = ()
     description: str | None = None
     datatype_uri: str = Field(min_length=1)
     physical_name: str = Field(min_length=1)
@@ -54,6 +56,8 @@ class CandidateField(FrozenModel):
 class CandidateObject(FrozenModel):
     ref: SemanticRef
     label: str = Field(min_length=1)
+    # Additional rdfs:label values kept for synonym recall; never a second identity.
+    labels: tuple[str, ...] = ()
     description: str | None = None
     data_source_ref: str = Field(min_length=1)
     physical_namespace: str | None = None

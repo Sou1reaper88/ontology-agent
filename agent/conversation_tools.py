@@ -49,6 +49,15 @@ TOOLS = [{"type": "function", "function": {
     for name, (model, description) in TOOL_MODELS.items()]
 
 
+def _field_index(field):
+    """Compact field entry; aliases only appear when the ontology declares them."""
+    item = {"ref": field.ref, "object_ref": field.object_ref,
+            "name": field.physical_name, "label": field.label}
+    if field.labels:
+        item["labels"] = list(field.labels)
+    return item
+
+
 class ConversationTools:
     def __init__(self, *, program_id, request, system_time=None):
         self.program_id = program_id
@@ -122,14 +131,14 @@ class ConversationTools:
         args = TOOL_MODELS[name][0].model_validate(arguments)
         if name == "search_tables":
             candidates = self._catalog().retrieve(args.query, object_limit=args.limit, field_limit_per_object=1)
-            value = {"objects": [{"ref": o.ref, "label": o.label, "description": o.description,
+            value = {"objects": [{"ref": o.ref, "label": o.label, "labels": list(o.labels),
+                       "description": o.description,
                        "table": self._table_name(o), "family_ref": o.family_ref} for o in candidates.objects],
                      "families": [f.model_dump(mode="json") for f in candidates.families]}
         elif name in {"read_fields", "get_field_mappings"}:
             objects, fields = self._selected_fields(args)
             if name == "read_fields":
-                value = {"fields": [f.model_dump(mode="json") if args.field_refs else {
-                    "ref": f.ref, "object_ref": f.object_ref, "name": f.physical_name, "label": f.label}
+                value = {"fields": [f.model_dump(mode="json") if args.field_refs else _field_index(f)
                     for f in fields], "details_loaded": bool(args.field_refs)}
             else:
                 value = {"mappings": [{"object_ref": o.ref, "table": self._table_name(o),

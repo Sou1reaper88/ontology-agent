@@ -73,13 +73,15 @@ def _best_mapping(
     return min(candidates, key=lambda item: (-item.priority, item.uri), default=None)
 
 
-def _semantic_text(element: SemanticElement) -> tuple[str, ...]:
-    return (
-        element.short_name,
-        element.label,
-        element.description or "",
-        *(item.value for item in element.labels),
-    )
+def _alternate_labels(element: SemanticElement) -> tuple[str, ...]:
+    """Return rdfs:label aliases minus the preferred label, deduplicated in order."""
+    preferred = element.label
+    alternates: list[str] = []
+    for item in element.labels:
+        value = item.value.strip()
+        if value and value != preferred and value not in alternates:
+            alternates.append(value)
+    return tuple(alternates)
 
 
 class MetadataCandidateCatalog:
@@ -154,6 +156,7 @@ class MetadataCandidateCatalog:
                         ref=property_.short_name,
                         object_ref=concept.short_name,
                         label=property_.label,
+                        labels=_alternate_labels(property_),
                         description=property_.description,
                         datatype_uri=property_.datatype_uri,
                         physical_name=field_mapping.field_name,
@@ -188,6 +191,7 @@ class MetadataCandidateCatalog:
                 CandidateObject(
                     ref=concept.short_name,
                     label=concept.label,
+                    labels=_alternate_labels(concept),
                     description=concept.description,
                     data_source_ref=object_mapping.data_source_uri,
                     physical_namespace=object_mapping.physical_namespace,
@@ -301,6 +305,7 @@ class MetadataCandidateCatalog:
                     (
                         (field.physical_name, 120),
                         (field.label, 100),
+                        *(tuple((alias, 80) for alias in field.labels)),
                         (field.description, 70),
                     ),
                 )
@@ -330,6 +335,9 @@ class MetadataCandidateCatalog:
                 (
                     (object_.physical_name, 140),
                     (object_.label, 120),
+                    # Aliases are a secondary signal: they recall an object, but
+                    # never outrank a published label that matches the request.
+                    *(tuple((alias, 90) for alias in object_.labels)),
                     (object_.description, 90),
                 ),
             )
