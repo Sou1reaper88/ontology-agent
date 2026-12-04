@@ -11,7 +11,36 @@ from typing import Any, Literal
 
 import yaml
 from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
+
+_YAML_PATH = Path(__file__).resolve().parent / "settings.yaml"
+
+
+class _YamlSettingsSource(PydanticBaseSettingsSource):
+    """YAML defaults, ranked below environment variables and `.env`.
+
+    pydantic-settings gives init arguments the highest priority, so passing the
+    YAML document as constructor keywords used to make container environment
+    variables ineffective. Supplying it as a source keeps YAML as defaults only.
+    """
+
+    def __init__(self, settings_cls: type[BaseSettings], path: Path = _YAML_PATH) -> None:
+        super().__init__(settings_cls)
+        self._path = path
+
+    def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
+        # Values are loaded in bulk by __call__; the protocol still requires this.
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        if not self._path.exists():
+            return {}
+        data = yaml.safe_load(self._path.read_text(encoding="utf-8")) or {}
+        return data if isinstance(data, dict) else {}
 
 
 class DatabaseSettings(BaseSettings):
@@ -135,20 +164,27 @@ class Settings(BaseSettings):
     ontology: OntologySettings = Field(default_factory=OntologySettings)
 
     @classmethod
-    def from_yaml(cls, path: str | Path) -> Settings:
-        """从 YAML 文件加载配置（与 .env 合并，.env 优先）。"""
-        path = Path(path)
-        if not path.exists():
-            return cls()
-        with path.open(encoding="utf-8") as f:
-            data: dict[str, Any] = yaml.safe_load(f) or {}
-        return cls(**data)
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Precedence: init arguments > environment > .env > YAML defaults."""
+        return (
+            init_settings,
+            env_settings,
+            dotenv_settings,
+            _YamlSettingsSource(settings_cls),
+            file_secret_settings,
+        )
 
 
 def get_settings() -> Settings:
-    """获取配置单例（YAML 提供默认值，.env 覆盖敏感项）。"""
-    yaml_path = Path(__file__).resolve().parent / "settings.yaml"
-    return Settings.from_yaml(yaml_path)
+    """Build settings once: YAML supplies defaults, environment overrides them."""
+    return Settings()
 
 
 settings = get_settings()
