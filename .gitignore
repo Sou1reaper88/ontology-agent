@@ -38,3 +38,7 @@ frontend/dist/
 
 # 本机运行时数据（外部本体包等，不进入版本库）
 .local/
+
+# 本地探测与导出产物（真实模型跑批、JSON 导出等）
+artifacts/
+

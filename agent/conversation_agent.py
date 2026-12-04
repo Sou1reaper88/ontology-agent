@@ -18,6 +18,8 @@ MAX_MODEL_CALLS = 9
 MAX_TOOL_CALLS = 16
 # A rejected delivery gets one more authoring attempt with the reason attached.
 MAX_DELIVERY_RETRIES = 1
+# Keep a bounded copy of the rejected answer for diagnosis, never the whole script.
+_REJECTED_SQL_LIMIT = 4000
 
 SYSTEM = (
     "你是与用户自然协作的取数智能体。由你统一理解意图、分析口径和编写SQL。"
@@ -303,12 +305,15 @@ def run_conversation_agent(user_query, *, assembled_context=None, history=None,
             )
             if retryable:
                 attempt = MAX_DELIVERY_RETRIES - state["retries_left"] + 1
+                feedback = _delivery_feedback(reason)
                 emit("delivery_validation", "交付校验未通过",
                      "把校验原因回灌给模型，在剩余预算内修正一次。",
-                     {"attempt": attempt, "reason": reason}, False)
+                     {"attempt": attempt, "reason": reason, "feedback": feedback,
+                      "rejected_sql": content[:_REJECTED_SQL_LIMIT],
+                      "rejected_sql_chars": len(content)}, False)
                 messages = list(state["messages"]) + [
                     {"role": "assistant", "content": content}]
-                return {"retry": True, "feedback": _delivery_feedback(reason),
+                return {"retry": True, "feedback": feedback,
                         "messages": messages,
                         "retries_left": state["retries_left"] - 1}
             inference = {"overall_confidence": "low", "reasons": answer.assumptions or ["SQL尚未通过交付条件"],
