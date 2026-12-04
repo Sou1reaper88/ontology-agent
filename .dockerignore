@@ -1,0 +1,33 @@
+# 构建镜像时排除的内容：密钥、本地环境、版本库元数据与文档
+.git
+.gitignore
+.gitattributes
+
+# 本地虚拟环境与工具缓存
+.venv
+.pytest_cache
+__pycache__
+*.py[cod]
+*.egg-info
+.ruff_cache
+
+# 开发工作树与本地数据
+.worktrees
+.workbuddy
+.codex-artifacts
+.local
+
+# 密钥绝不进镜像
+.env
+.env.*
+!.env.example
+
+# 前端依赖与构建产物（前端由独立镜像构建）
+frontend/node_modules
+frontend/dist
+*.tsbuildinfo
+
+# 运行时不需要的文档、图与测试
+docs
+architecture
+tests
