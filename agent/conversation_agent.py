@@ -2,16 +2,21 @@
 import json
 import logging
 import time
-from typing import Literal
+from typing import Literal, TypedDict
 
 import httpx
+from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from agent.conversation_tools import ConversationTools, TOOLS, TOOL_MODELS
+from agent.conversation_tools import TOOL_MODELS, TOOLS, ConversationTools
 from agent.program_generation import derive_program_id
-from tools.llm_client import get_llm_client, PLACEHOLDER_KEY
+from tools.llm_client import PLACEHOLDER_KEY, get_llm_client
 
 logger = logging.getLogger(__name__)
+
+MAX_MODEL_CALLS = 9
+MAX_TOOL_CALLS = 16
+
 SYSTEM = (
     "你是与用户自然协作的取数智能体。由你统一理解意图、分析口径和编写SQL。"
     "结合历史及当前生效提示词，以本轮原文决定操作；历史待办不等于本轮要求重新生成。"
@@ -107,6 +112,68 @@ def _tool_evidence(name, arguments, value):
     return safe_args, result
 
 
+class _AgentState(TypedDict, total=False):
+    """State carried through one conversation turn."""
+
+    messages: list[dict]
+    tool_count: int
+    call_index: int
+    pending_message: dict | None
+    outcome: dict | None
+
+
+def _model_payload(client, messages, call_index):
+    payload = {"model": client.model, "messages": messages, "tools": TOOLS,
+               "tool_choice": "none" if call_index == MAX_MODEL_CALLS else "auto",
+               "response_format": {"type": "json_object"}}
+    if getattr(client, "max_tokens", None):
+        payload["max_tokens"] = client.max_tokens
+    if getattr(client, "temperature", None) is not None:
+        payload["temperature"] = client.temperature
+    return payload
+
+
+def _delivery_result(capabilities, answer):
+    """Return the delivered output, or raise the reason it cannot be delivered."""
+    if answer.unresolved_items:
+        raise ValueError("仍有未确认事项：" + "；".join(answer.unresolved_items))
+    artifact = capabilities.validate(answer.sql, allow_cte=answer.allow_cte, assumptions=answer.assumptions)
+    program = artifact["program"]
+    if answer.delivery_mode == "table":
+        if program is None:
+            raise ValueError("正式取数默认需要物化结果表，请使用DROP TABLE IF EXISTS / CREATE TABLE AS SELECT")
+        if artifact["statement_count"] != len(program.statements) * 2:
+            raise ValueError("建表程序的每一步都必须是DROP/CREATE配对，不能附加裸查询或末尾清理")
+        expected = f"temp_oa_{capabilities.program_id}_result_table"
+        if program.result_table.casefold() != expected.casefold():
+            raise ValueError(f"最后一个物化目标必须是{expected}")
+    elif program is not None:
+        raise ValueError("用户要求仅查询时不得生成建表程序")
+    mode = "authored_program" if program else "authored_query"
+    return {"success": True, "sql": answer.sql, "generation_mode": mode, "errors": [],
+            "inference_evidence": artifact["inference_evidence"]}, (
+        [statement.model_dump(mode="json") for statement in program.statements] if program else [])
+
+
+def _failure_output(error, finish):
+    """Map a turn failure to a sanitized diagnostic, without retrying the model."""
+    if isinstance(error, httpx.HTTPStatusError):
+        code, text = "conversation_provider_http_error", f"对话模型提供方返回 HTTP {error.response.status_code}，本轮未自动重试。"
+    elif isinstance(error, httpx.TimeoutException):
+        code, text = "conversation_provider_timeout", "对话模型请求超时，本轮未自动重试。"
+    elif isinstance(error, httpx.RequestError):
+        code, text = "conversation_provider_network_error", "对话模型网络连接失败，本轮未自动重试。"
+    elif str(error) == "missing credentials":
+        code, text = "conversation_provider_configuration_missing", "对话模型访问凭据未配置。"
+    elif str(error) in {"response truncated", "empty response"}:
+        code = "conversation_response_truncated" if str(error) == "response truncated" else "conversation_response_empty"
+        text = "对话模型响应被截断。" if str(error) == "response truncated" else "对话模型未返回文本或工具调用。"
+    else:
+        code, text = "conversation_response_contract_invalid", "对话响应或工具格式不符合约束，或已达到本轮调用上限；未自动重试。"
+    return finish({"success": False, "sql": None, "generation_mode": "conversation",
+                   "diagnostics": [{"code": code, "message": text}], "errors": [text]}, text, False)
+
+
 def run_conversation_agent(user_query, *, assembled_context=None, history=None,
                            conversation_context=None, additional_context=None,
                            on_step=None, **generation_kwargs):
@@ -114,7 +181,7 @@ def run_conversation_agent(user_query, *, assembled_context=None, history=None,
     context = assembled_context if assembled_context is not None else json.dumps({
         "history": history or [], "prompt": conversation_context,
         "additional_context": additional_context}, ensure_ascii=False)
-    trace, started, tool_count = [], time.monotonic(), 0
+    trace, started = [], time.monotonic()
 
     def emit(node, label, summary, payload, ok=True):
         step = {"node": node, "label": label, "status": "success" if ok else "error",
@@ -133,6 +200,111 @@ def run_conversation_agent(user_query, *, assembled_context=None, history=None,
              {k: output[k] for k in EVIDENCE_KEYS if k in output}, response_ok)
         return {**output, "markdown": text, "trace": trace}
 
+    def call_model(state):
+        call_index = state["call_index"] + 1
+        messages = state["messages"]
+        payload = _model_payload(client, messages, call_index)
+        model_started = time.monotonic()
+        try:
+            response = httpx.post(f"{client.base_url.rstrip('/')}/chat/completions",
+                headers={"Authorization": f"Bearer {client.api_key}"}, timeout=client.timeout, json=payload)
+            response.raise_for_status()
+        except Exception as error:
+            emit("model_call", "对话模型调用", f"第 {call_index} 次模型调用未完成。",
+                 {"call_index": call_index,
+                  "request_duration_ms": int((time.monotonic() - model_started) * 1000),
+                  "outcome": "error", "error_type": type(error).__name__}, False)
+            raise
+        choice = response.json()["choices"][0]
+        emit("model_call", "对话模型调用", f"第 {call_index} 次模型调用已返回。",
+             {"call_index": call_index,
+              "request_duration_ms": int((time.monotonic() - model_started) * 1000),
+              "outcome": "success", "finish_reason": choice.get("finish_reason"),
+              "tool_call_count": len(choice.get("message", {}).get("tool_calls") or [])})
+        if choice.get("finish_reason") == "length":
+            raise ValueError("response truncated")
+        message = choice["message"]
+        calls = message.get("tool_calls") or []
+        if calls:
+            if (state["tool_count"] + len(calls) > MAX_TOOL_CALLS
+                    or any(call["function"]["name"] not in TOOL_MODELS for call in calls)):
+                raise ValueError("unsupported tool or budget exhausted")
+            messages = messages + [{k: v for k, v in message.items()
+                                    if k in {"role", "content", "tool_calls", "reasoning_content"}}]
+        return {"call_index": call_index, "messages": messages, "pending_message": message}
+
+    def run_tools(state):
+        calls = (state["pending_message"] or {}).get("tool_calls") or []
+        messages = list(state["messages"])
+        tool_count = state["tool_count"]
+        for call in calls:
+            tool_count += 1
+            name = call["function"]["name"]
+            arguments = {}
+            try:
+                arguments = json.loads(call["function"]["arguments"])
+                value, summary = capabilities.execute(name, arguments)
+                ok = value.get("valid", True)
+            except (ValueError, ValidationError) as error:
+                value = {"errors": ["工具参数格式不正确" if isinstance(error, ValidationError) else str(error)]}
+                summary, ok = "能力调用未完成，可依据错误调整参数。", False
+            except Exception as error:
+                logger.warning("Capability unavailable: %s", type(error).__name__)
+                value = {"errors": ["本体读取/能力调用当前不可用，底层原因尚未确认"]}
+                summary, ok = "能力暂不可用，未虚构元数据。", False
+            safe_args, observed = _tool_evidence(name, arguments if isinstance(arguments, dict) else {}, value)
+            emit("conversation_action", "能力工具 · " + name, summary or "按需读取事实或校验SQL，不执行。",
+                 {"tool": name, "success": ok, "arguments": safe_args, "result": observed,
+                  "errors": value.get("errors", []), "package": value.get("package")}, ok)
+            messages.append({"role": "tool", "tool_call_id": call["id"],
+                             "content": json.dumps(value, ensure_ascii=False)})
+        return {"messages": messages, "tool_count": tool_count}
+
+    def deliver(state):
+        content = (state["pending_message"] or {}).get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("empty response")
+        if not content.lstrip().startswith("{"):
+            return {"outcome": finish({"success": True, "sql": None, "generation_mode": "conversation",
+                                       "errors": []}, content)}
+        answer = Answer.model_validate(json.loads(content))
+        if not answer.sql:
+            return {"outcome": finish({"success": True, "sql": None, "generation_mode": "conversation",
+                "errors": [], "missing_information": answer.unresolved_items}, answer.reply)}
+        try:
+            result, steps = _delivery_result(capabilities, answer)
+        except Exception as error:
+            reason = str(error) if isinstance(error, ValueError) and not isinstance(error, ValidationError) \
+                else "本体或交付校验当前不可用，无法确认此SQL合格"
+            inference = {"overall_confidence": "low", "reasons": answer.assumptions or ["SQL尚未通过交付条件"],
+                         "unresolved_items": answer.unresolved_items, "ontology_suggestions": []}
+            result = {"success": False, "sql": answer.sql, "generation_mode": "authored_draft",
+                      "errors": [reason], "missing_information": answer.unresolved_items,
+                      "inference_evidence": inference,
+                      "diagnostics": [{"code": "authored_sql_invalid", "message": reason}]}
+            steps = []
+            answer.reply += "\n此SQL为未通过交付校验的草稿，不可执行：" + reason
+        emit("program_generation", "模型编写SQL与交付校验",
+             "保留模型原SQL；本地校验不重写、不执行、不调用另一模型。",
+             {**{k: v for k, v in result.items() if k != "sql"}, "program_id": capabilities.program_id,
+              "platform": "hive", "program_steps": steps, "package": capabilities.package()}, result["success"])
+        return {"outcome": finish(result, answer.reply)}
+
+    def after_model(state):
+        return "run_tools" if (state["pending_message"] or {}).get("tool_calls") else "deliver"
+
+    def build_graph():
+        graph = StateGraph(_AgentState)
+        graph.add_node("call_model", call_model)
+        graph.add_node("run_tools", run_tools)
+        graph.add_node("deliver", deliver)
+        graph.add_edge(START, "call_model")
+        graph.add_conditional_edges("call_model", after_model,
+                                    {"run_tools": "run_tools", "deliver": "deliver"})
+        graph.add_edge("run_tools", "call_model")
+        graph.add_edge("deliver", END)
+        return graph.compile()
+
     try:
         if not client.api_key or client.api_key == PLACEHOLDER_KEY:
             raise ValueError("missing credentials")
@@ -145,120 +317,9 @@ def run_conversation_agent(user_query, *, assembled_context=None, history=None,
             {"role": "user", "content": "以下是历史上下文、本轮提示词与参考信息；本轮用户原文在下一条：\n" +
                 json.dumps({"context": context, **capabilities.defaults()}, ensure_ascii=False)},
             {"role": "user", "content": user_query}]
-        for call_index in range(1, 10):
-            payload = {"model": client.model, "messages": messages, "tools": TOOLS,
-                       "tool_choice": "none" if call_index == 9 else "auto",
-                       "response_format": {"type": "json_object"}}
-            if getattr(client, "max_tokens", None):
-                payload["max_tokens"] = client.max_tokens
-            if getattr(client, "temperature", None) is not None:
-                payload["temperature"] = client.temperature
-            model_started = time.monotonic()
-            try:
-                response = httpx.post(f"{client.base_url.rstrip('/')}/chat/completions",
-                    headers={"Authorization": f"Bearer {client.api_key}"}, timeout=client.timeout, json=payload)
-                response.raise_for_status()
-            except Exception as error:
-                emit("model_call", "对话模型调用", f"第 {call_index} 次模型调用未完成。",
-                     {"call_index": call_index,
-                      "request_duration_ms": int((time.monotonic() - model_started) * 1000),
-                      "outcome": "error", "error_type": type(error).__name__}, False)
-                raise
-            choice = response.json()["choices"][0]
-            emit("model_call", "对话模型调用", f"第 {call_index} 次模型调用已返回。",
-                 {"call_index": call_index,
-                  "request_duration_ms": int((time.monotonic() - model_started) * 1000),
-                  "outcome": "success", "finish_reason": choice.get("finish_reason"),
-                  "tool_call_count": len(choice.get("message", {}).get("tool_calls") or [])})
-            if choice.get("finish_reason") == "length":
-                raise ValueError("response truncated")
-            message = choice["message"]
-            calls = message.get("tool_calls") or []
-            if calls:
-                if tool_count + len(calls) > 16 or any(c["function"]["name"] not in TOOL_MODELS for c in calls):
-                    raise ValueError("unsupported tool or budget exhausted")
-                messages.append({k: v for k, v in message.items()
-                                 if k in {"role", "content", "tool_calls", "reasoning_content"}})
-                for call in calls:
-                    tool_count += 1
-                    name = call["function"]["name"]
-                    arguments = {}
-                    try:
-                        arguments = json.loads(call["function"]["arguments"])
-                        value, summary = capabilities.execute(name, arguments)
-                        ok = value.get("valid", True)
-                    except (ValueError, ValidationError) as error:
-                        value = {"errors": ["工具参数格式不正确" if isinstance(error, ValidationError) else str(error)]}
-                        summary, ok = "能力调用未完成，可依据错误调整参数。", False
-                    except Exception as error:
-                        logger.warning("Capability unavailable: %s", type(error).__name__)
-                        value = {"errors": ["本体读取/能力调用当前不可用，底层原因尚未确认"]}
-                        summary, ok = "能力暂不可用，未虚构元数据。", False
-                    safe_args, observed = _tool_evidence(name, arguments if isinstance(arguments, dict) else {}, value)
-                    emit("conversation_action", "能力工具 · " + name, summary or "按需读取事实或校验SQL，不执行。",
-                         {"tool": name, "success": ok, "arguments": safe_args, "result": observed,
-                          "errors": value.get("errors", []), "package": value.get("package")}, ok)
-                    messages.append({"role": "tool", "tool_call_id": call["id"],
-                                     "content": json.dumps(value, ensure_ascii=False)})
-                continue
-            content = message.get("content")
-            if not isinstance(content, str) or not content.strip():
-                raise ValueError("empty response")
-            if not content.lstrip().startswith("{"):
-                return finish({"success": True, "sql": None, "generation_mode": "conversation", "errors": []}, content)
-            answer = Answer.model_validate(json.loads(content))
-            if not answer.sql:
-                return finish({"success": True, "sql": None, "generation_mode": "conversation", "errors": [],
-                    "missing_information": answer.unresolved_items}, answer.reply)
-            try:
-                if answer.unresolved_items:
-                    raise ValueError("仍有未确认事项：" + "；".join(answer.unresolved_items))
-                artifact = capabilities.validate(answer.sql, allow_cte=answer.allow_cte, assumptions=answer.assumptions)
-                program = artifact["program"]
-                if answer.delivery_mode == "table":
-                    if program is None:
-                        raise ValueError("正式取数默认需要物化结果表，请使用DROP TABLE IF EXISTS / CREATE TABLE AS SELECT")
-                    if artifact["statement_count"] != len(program.statements) * 2:
-                        raise ValueError("建表程序的每一步都必须是DROP/CREATE配对，不能附加裸查询或末尾清理")
-                    expected = f"temp_oa_{capabilities.program_id}_result_table"
-                    if program.result_table.casefold() != expected.casefold():
-                        raise ValueError(f"最后一个物化目标必须是{expected}")
-                elif program is not None:
-                    raise ValueError("用户要求仅查询时不得生成建表程序")
-                mode = "authored_program" if program else "authored_query"
-                result = {"success": True, "sql": answer.sql, "generation_mode": mode, "errors": [],
-                          "inference_evidence": artifact["inference_evidence"]}
-                steps = [s.model_dump(mode="json") for s in program.statements] if program else []
-            except Exception as error:
-                reason = str(error) if isinstance(error, ValueError) and not isinstance(error, ValidationError) else "本体或交付校验当前不可用，无法确认此SQL合格"
-                inference = {"overall_confidence": "low", "reasons": answer.assumptions or ["SQL尚未通过交付条件"],
-                             "unresolved_items": answer.unresolved_items, "ontology_suggestions": []}
-                result = {"success": False, "sql": answer.sql, "generation_mode": "authored_draft",
-                          "errors": [reason], "missing_information": answer.unresolved_items,
-                          "inference_evidence": inference,
-                          "diagnostics": [{"code": "authored_sql_invalid", "message": reason}]}
-                steps = []
-                answer.reply += "\n此SQL为未通过交付校验的草稿，不可执行：" + reason
-            emit("program_generation", "模型编写SQL与交付校验",
-                 "保留模型原SQL；本地校验不重写、不执行、不调用另一模型。",
-                 {**{k: v for k, v in result.items() if k != "sql"}, "program_id": capabilities.program_id,
-                  "platform": "hive", "program_steps": steps, "package": capabilities.package()}, result["success"])
-            return finish(result, answer.reply)
-        raise ValueError("tool budget exhausted")
+        state = build_graph().invoke({"messages": messages, "tool_count": 0, "call_index": 0,
+                                      "pending_message": None, "outcome": None})
+        return state["outcome"]
     except Exception as error:
         logger.warning("Conversation model failed: %s", type(error).__name__)
-        if isinstance(error, httpx.HTTPStatusError):
-            code, text = "conversation_provider_http_error", f"对话模型提供方返回 HTTP {error.response.status_code}，本轮未自动重试。"
-        elif isinstance(error, httpx.TimeoutException):
-            code, text = "conversation_provider_timeout", "对话模型请求超时，本轮未自动重试。"
-        elif isinstance(error, httpx.RequestError):
-            code, text = "conversation_provider_network_error", "对话模型网络连接失败，本轮未自动重试。"
-        elif str(error) == "missing credentials":
-            code, text = "conversation_provider_configuration_missing", "对话模型访问凭据未配置。"
-        elif str(error) in {"response truncated", "empty response"}:
-            code = "conversation_response_truncated" if str(error) == "response truncated" else "conversation_response_empty"
-            text = "对话模型响应被截断。" if str(error) == "response truncated" else "对话模型未返回文本或工具调用。"
-        else:
-            code, text = "conversation_response_contract_invalid", "对话响应或工具格式不符合约束，或已达到本轮调用上限；未自动重试。"
-        return finish({"success": False, "sql": None, "generation_mode": "conversation",
-                       "diagnostics": [{"code": code, "message": text}], "errors": [text]}, text, False)
+        return _failure_output(error, finish)
