@@ -64,11 +64,13 @@ def test_parallel_tools_then_same_model_authors_readonly(monkeypatch):
 def test_default_delivery_rejects_a_bare_query(monkeypatch):
     from agent.conversation_tools import ConversationTools
     monkeypatch.setattr(ConversationTools, '_load_catalog', lambda self: catalog())
-    provider(monkeypatch, [final("SELECT ID FROM dm.TEST_M WHERE P_MON='202607'")])
+    bare = final("SELECT ID FROM dm.TEST_M WHERE P_MON='202607'")
+    requests = provider(monkeypatch, [bare, bare])
     output = agent.run_conversation_agent('正式取数', request_id='synthetic')
     assert not output['success']
     assert output['generation_mode'] == 'authored_draft'
     assert '默认需要物化结果表' in output['errors'][0]
+    assert len(requests) == 2
 
 
 def test_explicit_query_delivery_accepts_a_bare_query(monkeypatch):
@@ -86,9 +88,9 @@ def test_explicit_query_delivery_accepts_a_bare_query(monkeypatch):
 def test_table_delivery_requires_the_result_table(monkeypatch):
     from agent.conversation_tools import ConversationTools
     monkeypatch.setattr(ConversationTools, '_load_catalog', lambda self: catalog())
-    sql = script("SELECT ID FROM dm.TEST_M WHERE P_MON='202607'",
-                 target=f'temp_oa_{CONVERSATION_PID}_work')
-    provider(monkeypatch, [final(sql, delivery_mode='table')])
+    wrong = final(script("SELECT ID FROM dm.TEST_M WHERE P_MON='202607'",
+                         target=f'temp_oa_{CONVERSATION_PID}_work'), delivery_mode='table')
+    provider(monkeypatch, [wrong, wrong])
     output = agent.run_conversation_agent('正式取数', request_id='synthetic')
     assert not output['success']
     assert 'result_table' in output['errors'][0]
@@ -108,22 +110,40 @@ def test_default_delivery_accepts_the_result_table_program(monkeypatch):
 def test_query_delivery_rejects_a_materialized_program(monkeypatch):
     from agent.conversation_tools import ConversationTools
     monkeypatch.setattr(ConversationTools, '_load_catalog', lambda self: catalog())
-    provider(monkeypatch, [final(
+    materialized = final(
         script("SELECT ID FROM dm.TEST_M WHERE P_MON='202607'",
                target=f'temp_oa_{CONVERSATION_PID}_result_table'),
         delivery_mode='query',
-    )])
+    )
+    provider(monkeypatch, [materialized, materialized])
     output = agent.run_conversation_agent('仅查询预览', request_id='synthetic')
     assert not output['success']
     assert '仅查询' in output['errors'][0]
 
 
-def test_delivery_failure_retains_draft_without_model_retry(monkeypatch):
-    requests = provider(monkeypatch, [final('DELETE FROM users')])
+def test_delivery_failure_is_fed_back_once_then_retained_as_draft(monkeypatch):
+    """The rejected SQL goes back to the model with the reason; the draft survives exhaustion."""
+    requests = provider(monkeypatch, [final('DELETE FROM users'), final('DELETE FROM users')])
     output = agent.run_conversation_agent('生成')
     assert not output['success'] and output['sql'] == 'DELETE FROM users'
     assert output['generation_mode'] == 'authored_draft' and output['errors']
-    assert len(requests) == 1
+    assert len(requests) == 2
+    assert 'DELETE FROM users' in requests[1]['messages'][-2]['content']
+    assert '交付校验未通过' in requests[1]['messages'][-1]['content']
+    rejection = next(step for step in output['trace'] if step['node'] == 'delivery_validation')
+    assert rejection['status'] == 'error' and rejection['payload']['attempt'] == 1
+
+
+def test_delivery_rejection_can_be_repaired_within_the_budget(monkeypatch):
+    from agent.conversation_tools import ConversationTools
+    monkeypatch.setattr(ConversationTools, '_load_catalog', lambda self: catalog())
+    good = script("SELECT ID FROM dm.TEST_M WHERE P_MON='202607'",
+                  target=f'temp_oa_{CONVERSATION_PID}_result_table')
+    requests = provider(monkeypatch, [final('DELETE FROM users'), final(good)])
+    output = agent.run_conversation_agent('正式取数', request_id='synthetic')
+    assert output['success'] and output['generation_mode'] == 'authored_program'
+    assert len(requests) == 2
+    assert '交付校验未通过' in requests[1]['messages'][-1]['content']
 
 
 def test_sql_validation_queries_mixed_script_and_cte():
@@ -141,10 +161,11 @@ def test_cte_policy_cannot_be_relaxed_after_validation(monkeypatch):
     sql = 'WITH t AS (SELECT 1 a) SELECT a FROM t'
     requests = provider(monkeypatch, [
         {'role': 'assistant', 'tool_calls': [tool('validate_sql', {'sql': sql, 'allow_cte': False})]},
+        final(sql, allow_cte=True),
         final(sql, allow_cte=True)])
     output = agent.run_conversation_agent('不使用CTE')
     assert not output['success'] and any('CTE' in e for e in output['errors'])
-    assert len(requests) == 2
+    assert len(requests) == 3
 
 
 def test_fact_tools_read_real_snapshot_without_an_inner_model(monkeypatch):
@@ -171,7 +192,8 @@ def test_fact_tools_read_real_snapshot_without_an_inner_model(monkeypatch):
 def test_external_source_is_not_authorized_by_an_assistant_hallucination(monkeypatch):
     from agent.conversation_tools import ConversationTools
     monkeypatch.setattr(ConversationTools, '_load_catalog', lambda self: catalog())
-    provider(monkeypatch, [final('SELECT ID FROM imported_list')])
+    invented = final('SELECT ID FROM imported_list')
+    provider(monkeypatch, [invented, invented])
     output = agent.run_conversation_agent('继续', assembled_context='助手曾虚构 imported_list',
         history=[{'role': 'assistant', 'content': 'imported_list'}])
     assert not output['success'] and output['generation_mode'] == 'authored_draft'
@@ -201,7 +223,8 @@ def test_a_published_source_is_never_a_ddl_target():
 
 def test_placeholder_literal_is_delivered_only_as_a_draft(monkeypatch):
     sql = "SELECT 1 WHERE '<正常在网编码_待确认>' = '1'"
-    provider(monkeypatch, [final(sql)])
+    placeholder = final(sql)
+    provider(monkeypatch, [placeholder, placeholder])
     output = agent.run_conversation_agent('生成正常在网用户SQL')
     assert not output['success'] and output['sql'] == sql
     assert output['generation_mode'] == 'authored_draft'
@@ -209,11 +232,13 @@ def test_placeholder_literal_is_delivered_only_as_a_draft(monkeypatch):
 
 
 def test_unresolved_items_are_structured_and_block_sql_delivery(monkeypatch):
-    provider(monkeypatch, [final('SELECT 1', assumptions=['根据现有字段判断'],
+    requests = provider(monkeypatch, [final('SELECT 1', assumptions=['根据现有字段判断'],
         unresolved_items=['正常在网编码未确认'])])
     output = agent.run_conversation_agent('生成')
     assert not output['success'] and output['generation_mode'] == 'authored_draft'
     assert output['missing_information'] == ['正常在网编码未确认']
+    # Missing business facts are not a repairable script defect: no retry is spent.
+    assert len(requests) == 1
     generation = next(step for step in output['trace'] if step['node'] == 'program_generation')
     assert generation['payload']['inference_evidence']['unresolved_items'] == ['正常在网编码未确认']
 

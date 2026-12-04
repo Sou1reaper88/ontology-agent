@@ -16,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 MAX_MODEL_CALLS = 9
 MAX_TOOL_CALLS = 16
+# A rejected delivery gets one more authoring attempt with the reason attached.
+MAX_DELIVERY_RETRIES = 1
 
 SYSTEM = (
     "你是与用户自然协作的取数智能体。由你统一理解意图、分析口径和编写SQL。"
@@ -32,6 +34,7 @@ SYSTEM = (
     "正常问答、解释已有SQL、讨论失败原因、给出本体改进建议都可以自然回答，SQL置null。"
     "可按需调用五个只读能力工具，零个、多个、任意顺序均可，不存在生成SQL工具或固定流程。"
     "自己编写SQL，可用validate_sql获取错误后按需修改；工具不会替你写SQL或调用模型。"
+    "收到「交付校验未通过」的反馈时，按该原因修正脚本并重新输出完整JSON，不要重复同一错误。"
     "缺少登记关系/口径并不阻止推断：依据表名、表描述、字段名、字段描述及用户补充提出合理假设并说明，不能虚构元数据事实。"
     "需要时先读字段索引，再读取相关字段完整描述及映射，避免一次获取所有无关字段。"
     "局部纠正只修改指出的条件，其余口径和明确账期保留；NULL与0是否等价由业务语义决定，不一概扩大。"
@@ -120,6 +123,9 @@ class _AgentState(TypedDict, total=False):
     call_index: int
     pending_message: dict | None
     outcome: dict | None
+    retries_left: int
+    retry: bool
+    feedback: str | None
 
 
 def _model_payload(client, messages, call_index):
@@ -153,6 +159,14 @@ def _delivery_result(capabilities, answer):
     return {"success": True, "sql": answer.sql, "generation_mode": mode, "errors": [],
             "inference_evidence": artifact["inference_evidence"]}, (
         [statement.model_dump(mode="json") for statement in program.statements] if program else [])
+
+
+def _delivery_feedback(reason):
+    """Turn a deterministic delivery rejection into one actionable authoring retry."""
+    return ("交付校验未通过：" + reason +
+            "\n请按该原因修正脚本，并重新输出完整 JSON（reply、sql、delivery_mode、allow_cte、"
+            "assumptions、unresolved_items）；不要虚构表或字段。若确实无法满足，请把原因写入 "
+            "unresolved_items 并给出可读说明。")
 
 
 def _failure_output(error, finish):
@@ -203,6 +217,9 @@ def run_conversation_agent(user_query, *, assembled_context=None, history=None,
     def call_model(state):
         call_index = state["call_index"] + 1
         messages = state["messages"]
+        feedback = state.get("feedback")
+        if feedback:
+            messages = messages + [{"role": "user", "content": feedback}]
         payload = _model_payload(client, messages, call_index)
         model_started = time.monotonic()
         try:
@@ -231,7 +248,8 @@ def run_conversation_agent(user_query, *, assembled_context=None, history=None,
                 raise ValueError("unsupported tool or budget exhausted")
             messages = messages + [{k: v for k, v in message.items()
                                     if k in {"role", "content", "tool_calls", "reasoning_content"}}]
-        return {"call_index": call_index, "messages": messages, "pending_message": message}
+        return {"call_index": call_index, "messages": messages, "pending_message": message,
+                "feedback": None, "retry": False}
 
     def run_tools(state):
         calls = (state["pending_message"] or {}).get("tool_calls") or []
@@ -276,6 +294,23 @@ def run_conversation_agent(user_query, *, assembled_context=None, history=None,
         except Exception as error:
             reason = str(error) if isinstance(error, ValueError) and not isinstance(error, ValidationError) \
                 else "本体或交付校验当前不可用，无法确认此SQL合格"
+            retryable = (
+                isinstance(error, ValueError)
+                and not isinstance(error, ValidationError)
+                and not answer.unresolved_items
+                and state["retries_left"] > 0
+                and state["call_index"] < MAX_MODEL_CALLS
+            )
+            if retryable:
+                attempt = MAX_DELIVERY_RETRIES - state["retries_left"] + 1
+                emit("delivery_validation", "交付校验未通过",
+                     "把校验原因回灌给模型，在剩余预算内修正一次。",
+                     {"attempt": attempt, "reason": reason}, False)
+                messages = list(state["messages"]) + [
+                    {"role": "assistant", "content": content}]
+                return {"retry": True, "feedback": _delivery_feedback(reason),
+                        "messages": messages,
+                        "retries_left": state["retries_left"] - 1}
             inference = {"overall_confidence": "low", "reasons": answer.assumptions or ["SQL尚未通过交付条件"],
                          "unresolved_items": answer.unresolved_items, "ontology_suggestions": []}
             result = {"success": False, "sql": answer.sql, "generation_mode": "authored_draft",
@@ -293,6 +328,9 @@ def run_conversation_agent(user_query, *, assembled_context=None, history=None,
     def after_model(state):
         return "run_tools" if (state["pending_message"] or {}).get("tool_calls") else "deliver"
 
+    def after_deliver(state):
+        return "call_model" if state.get("retry") else "end"
+
     def build_graph():
         graph = StateGraph(_AgentState)
         graph.add_node("call_model", call_model)
@@ -302,7 +340,8 @@ def run_conversation_agent(user_query, *, assembled_context=None, history=None,
         graph.add_conditional_edges("call_model", after_model,
                                     {"run_tools": "run_tools", "deliver": "deliver"})
         graph.add_edge("run_tools", "call_model")
-        graph.add_edge("deliver", END)
+        graph.add_conditional_edges("deliver", after_deliver,
+                                    {"call_model": "call_model", "end": END})
         return graph.compile()
 
     try:
@@ -318,7 +357,9 @@ def run_conversation_agent(user_query, *, assembled_context=None, history=None,
                 json.dumps({"context": context, **capabilities.defaults()}, ensure_ascii=False)},
             {"role": "user", "content": user_query}]
         state = build_graph().invoke({"messages": messages, "tool_count": 0, "call_index": 0,
-                                      "pending_message": None, "outcome": None})
+                                      "pending_message": None, "outcome": None,
+                                      "retries_left": MAX_DELIVERY_RETRIES,
+                                      "retry": False, "feedback": None})
         return state["outcome"]
     except Exception as error:
         logger.warning("Conversation model failed: %s", type(error).__name__)
