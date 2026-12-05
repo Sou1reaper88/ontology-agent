@@ -23,6 +23,12 @@ from ontology_core.planner import OntologyPlanner
 from ontology_core.repository import OntologyRepository, OntologySnapshot
 from ontology_core.resolver import OntologyResolver
 
+# DEPRECATED 2026-12-05（清理阶段 2，部分）：本文件的「影子预览」部分（SqlDiff、
+# OntologyEvidence、ShadowPackage、TemporalEvidence、OntologyShadowResult、
+# OntologyShadowService、get_ontology_shadow_service 及两个私有辅助函数）没有任何调用方。
+# 上方 OntologyRuntime / get_ontology_runtime 仍是生产代码（启动恢复与工具读快照），删除时务必保留。
+# 清单见 docs/deprecated.md
+
 logger = logging.getLogger(__name__)
 
 _TABLE_REFERENCE = re.compile(

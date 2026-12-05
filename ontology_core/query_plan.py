@@ -1,3 +1,5 @@
+# DEPRECATED 2026-12-05（清理阶段 2）：旧 QueryPlan 契约，仅被 planner/compiler 链使用。
+# 现行实现：ontology_core/program_models.py。删除前需跑通全量测试与 /ready 冒烟；清单见 docs/deprecated.md
 from __future__ import annotations
 
 from datetime import date

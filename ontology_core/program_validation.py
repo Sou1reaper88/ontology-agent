@@ -1,5 +1,8 @@
 """Validate a draft program DAG and bind every step to one ontology snapshot."""
 
+# DEPRECATED 2026-12-05（清理阶段 2）：程序 DAG 绑定校验，仅被未接线的 AdaptiveProgramPlanner 使用。
+# 现行实现：ontology_core/authored_sql.py。删除前需跑通全量测试与 /ready 冒烟；清单见 docs/deprecated.md
+
 from __future__ import annotations
 
 from datetime import datetime

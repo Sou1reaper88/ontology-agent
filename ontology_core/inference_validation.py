@@ -1,5 +1,8 @@
 """Validate LLM candidate plans against published metadata without guessing SQL."""
 
+# DEPRECATED 2026-12-05（清理阶段 2）：推理草稿校验器，仅被未接线的 LLM 推断链使用。
+# 现行实现：ontology_core/authored_sql.py。删除前需跑通全量测试与 /ready 冒烟；清单见 docs/deprecated.md
+
 from __future__ import annotations
 
 import re

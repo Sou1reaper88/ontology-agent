@@ -1,5 +1,8 @@
 """Model writes SQL and chooses read-only tools; Python verifies final output."""
 
+# DEPRECATED 2026-12-05（清理阶段 1）：旧 SQL 编写服务，无生产调用方。
+# 现行实现：agent/conversation_tools.py + ontology_core/authored_sql.py。删除前需跑通全量测试与 /ready 冒烟；清单见 docs/deprecated.md
+
 import json
 from datetime import timedelta
 

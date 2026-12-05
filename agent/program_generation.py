@@ -1,5 +1,8 @@
 """Generate one SQL program; production uses model authoring, not plan rendering."""
 
+# DEPRECATED 2026-12-05（清理阶段 1）：旧脚本生成服务；conversation_agent 仅借用 derive_program_id，迁移后整体删除。
+# 现行实现：agent/conversation_agent.py。删除前需跑通全量测试与 /ready 冒烟；清单见 docs/deprecated.md
+
 from __future__ import annotations
 
 import hashlib

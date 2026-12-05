@@ -1,5 +1,8 @@
 """Read-only relationship evidence; an empty graph is a valid starting point."""
 
+# DEPRECATED 2026-12-05（清理阶段 2）：关系证据图，仅被未接线的 LLM 推断链使用。
+# 现行实现：ontology_core/metadata_candidates.py。删除前需跑通全量测试与 /ready 冒烟；清单见 docs/deprecated.md
+
 from __future__ import annotations
 
 from enum import StrEnum

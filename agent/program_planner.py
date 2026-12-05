@@ -1,5 +1,8 @@
 """Adaptive SQL-free LLM planning with one targeted repair at most."""
 
+# DEPRECATED 2026-12-05（清理阶段 1）：自适应程序规划器，未接入会话生成。
+# 现行实现：agent/conversation_agent.py。删除前需跑通全量测试与 /ready 冒烟；清单见 docs/deprecated.md
+
 from __future__ import annotations
 
 import json

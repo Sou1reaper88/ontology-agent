@@ -1,3 +1,5 @@
+# DEPRECATED 2026-12-05（清理阶段 2）：旧语义索引，仅被 planner/program_validation 使用。
+# 现行实现：ontology_core/metadata_candidates.py。删除前需跑通全量测试与 /ready 冒烟；清单见 docs/deprecated.md
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable

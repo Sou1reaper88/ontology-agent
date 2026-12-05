@@ -1,5 +1,8 @@
 """Deterministically compile validated metadata hypotheses into Hive CTAS."""
 
+# DEPRECATED 2026-12-05（清理阶段 2）：早期推理编译器，仅被包导出与测试引用。
+# 现行实现：ontology_core/authored_sql.py。删除前需跑通全量测试与 /ready 冒烟；清单见 docs/deprecated.md
+
 from __future__ import annotations
 
 from ontology_core.compiler import _literal, _quote_identifier

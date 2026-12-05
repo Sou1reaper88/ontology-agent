@@ -4,6 +4,9 @@
 节点 8 格式化输出。对齐框架文档的执行流程与修复权限。
 """
 
+# DEPRECATED 2026-12-05（清理阶段 1）：旧版 LangGraph 八节点编排；API 未接入，只有测试引用。
+# 现行实现：agent/conversation_agent.py。删除前需跑通全量测试与 /ready 冒烟；清单见 docs/deprecated.md
+
 from __future__ import annotations
 
 import calendar
