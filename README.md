@@ -22,6 +22,8 @@
 - [部署说明](docs/deployment.md)
 - [开发环境验证说明](docs/dev-environment.md)
 - [生产就绪检查清单](deploy/PRODUCTION_CHECKLIST.md)
+- [Auto Ontology 能力缺口清单](docs/auto-ontology-gap.md)
+- [已废弃模块清单](docs/deprecated.md)
 
 ## 快速开始
 
