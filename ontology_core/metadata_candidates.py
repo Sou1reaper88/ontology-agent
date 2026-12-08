@@ -20,6 +20,50 @@ from ontology_core.semantic_models import PhysicalMapping, SemanticElement
 _WORD = re.compile(r"[a-z0-9_]+")
 _CJK = re.compile(r"[\u3400-\u9fff]+")
 
+# 可选依赖：装了 jieba/rank_bm25 就走混合打分，没装则退回纯词项打分。
+try:  # pragma: no cover - 依赖是否安装由环境决定
+    import jieba
+except ImportError:  # pragma: no cover
+    jieba = None
+
+try:  # pragma: no cover
+    from rank_bm25 import BM25Okapi
+except ImportError:  # pragma: no cover
+    BM25Okapi = None
+
+# BM25 归一化后叠加到词项分数上的权重（词项单项命中约 100~140）。
+BM25_OBJECT_WEIGHT = 120
+BM25_FIELD_WEIGHT = 60
+
+
+def _bm25_tokens(text: str) -> list[str]:
+    """中文用 jieba 分词，英文/数字保留原有切分；无 jieba 时退回 n-gram。"""
+    value = normalize_text(text)
+    if jieba is not None:
+        return [token for token in jieba.lcut(value) if token.strip()]
+    return list(_terms(value))
+
+
+def _bm25_index(documents) -> object | None:
+    if BM25Okapi is None:
+        return None
+    tokenized = [_bm25_tokens(text) for text in documents]
+    if not tokenized or not any(tokenized):
+        return None
+    return BM25Okapi(tokenized)
+
+
+def _bm25_boosts(index, tokens: list[str], weight: int) -> list[int]:
+    """按本次查询的最高分归一化，避免不同查询之间量纲不一致。"""
+    if index is None or not tokens:
+        return []
+    values = [float(value) for value in index.get_scores(tokens)]
+    peak = max(values) if values else 0.0
+    if peak <= 0:
+        return [0] * len(values)
+    return [int(value / peak * weight) for value in values]
+
+
 
 def _explicit_name(name: str, request: str) -> bool:
     return bool(re.search(r"(?<![a-z0-9_])" + re.escape(name.casefold())
@@ -101,6 +145,19 @@ class MetadataCandidateCatalog:
             field.ref: field for object_ in objects for field in object_.fields
         }
         self._families_by_ref = {item.ref: item for item in families}
+        # 混合检索索引：对象级与对象内字段级各建一个 BM25 语料。
+        self._object_bm25 = _bm25_index(
+            " ".join((item.label, item.description or "", *item.labels, item.physical_name, item.ref))
+            for item in objects
+        )
+        self._field_bm25 = {
+            item.ref: _bm25_index(
+                " ".join((field.label, field.description or "", *field.labels,
+                          field.physical_name, field.ref))
+                for field in item.fields
+            )
+            for item in objects
+        }
 
     @property
     def snapshot(self) -> OntologySnapshot:
@@ -291,15 +348,20 @@ class MetadataCandidateCatalog:
         field_limit_per_object: int = 12,
     ) -> CandidateContext:
         terms = _terms(request)
+        query_tokens = _bm25_tokens(request)
+        object_boosts = _bm25_boosts(self._object_bm25, query_tokens, BM25_OBJECT_WEIGHT)
         key_uris = {
             uri for relation in self._snapshot.catalog.relations
             for uri in (relation.source_property_uri, relation.target_property_uri) if uri
         }
         key_refs = {p.short_name for p in self._snapshot.catalog.properties if p.uri in key_uris}
         ranked: list[CandidateObject] = []
-        for object_ in self._objects:
+        for object_index, object_ in enumerate(self._objects):
+            field_boosts = _bm25_boosts(
+                self._field_bm25.get(object_.ref), query_tokens, BM25_FIELD_WEIGHT
+            )
             fields: list[CandidateField] = []
-            for field in object_.fields:
+            for field_index, field in enumerate(object_.fields):
                 score, matched = _rank(
                     terms,
                     (
@@ -309,6 +371,8 @@ class MetadataCandidateCatalog:
                         (field.description, 70),
                     ),
                 )
+                if field_index < len(field_boosts):
+                    score += field_boosts[field_index]
                 fields.append(
                     field.model_copy(
                         update={"retrieval_score": score, "matched_terms": matched}
@@ -342,11 +406,12 @@ class MetadataCandidateCatalog:
                 ),
             )
             field_score = fields[0].retrieval_score // 4 if fields else 0
+            object_boost = object_boosts[object_index] if object_index < len(object_boosts) else 0
             ranked.append(
                 object_.model_copy(
                     update={
                         "fields": tuple(selected_fields),
-                        "retrieval_score": object_score + field_score,
+                        "retrieval_score": object_score + field_score + object_boost,
                         "matched_terms": object_terms,
                     }
                 )

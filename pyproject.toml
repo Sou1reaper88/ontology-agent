@@ -29,6 +29,9 @@ dependencies = [
     "python-multipart>=0.0.9",
     "openpyxl>=3.1,<4",
     "sqlglot>=28.6,<29",
+    # 混合检索：中文分词 + BM25。代码在缺失时会自动退回纯词项打分。
+    "jieba>=0.42",
+    "rank-bm25>=0.2",
 ]
 
 [project.optional-dependencies]
