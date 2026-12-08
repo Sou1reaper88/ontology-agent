@@ -90,6 +90,20 @@ def expected_tables(sql: str) -> set[str]:
     return names
 
 
+def load_fixture(path: str) -> list[dict]:
+    """冻结的改写评测集：每条自带 query 与 expected_tables，不依赖数据库。"""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    return [
+        {
+            "case_number": item["id"],
+            "requirement": item["query"],
+            "query": item["query"],
+            "expected_tables": item["expected_tables"],
+        }
+        for item in data
+    ]
+
+
 def rank_of(expected: set[str], returned: list[str]) -> int | None:
     for index, ref in enumerate(returned, start=1):
         if ref in expected:
@@ -102,23 +116,29 @@ def main() -> int:
     parser.add_argument("--out", default="artifacts/retrieval-baseline.json")
     parser.add_argument("--limits", default="1,3,5,8")
     parser.add_argument("--mode", default="full", choices=("full", "terse"), help="terse=只取第一句")
+    parser.add_argument("--fixture", default="", help="冻结评测集 JSON（含 query 与 expected_tables）")
     args = parser.parse_args()
     limits = [int(item) for item in args.limits.split(",")]
 
     version, catalog, table_to_ref = load_catalog()
-    cases = load_cases(args.mode)
+    cases = load_fixture(args.fixture) if args.fixture else load_cases(args.mode)
 
     details = []
     totals = {k: {"hit": 0, "full": 0} for k in limits}
     mrr_sum = 0.0
     covered = 0
     for case in cases:
-        tables = expected_tables(case["reference_sql"])
+        if case.get("expected_tables"):
+            tables = {name.upper() for name in case["expected_tables"]}
+        else:
+            tables = expected_tables(case["reference_sql"])
         expected = {table_to_ref[t.casefold()] for t in tables if t.casefold() in table_to_ref}
+        unmapped = sorted(t for t in tables if t.casefold() not in table_to_ref)
         record = {
             "case_number": case["case_number"],
             "requirement_chars": len(case["requirement"]),
             "expected_tables": sorted(tables),
+            "unmapped_tables": unmapped,
             "expected_refs": sorted(expected),
             "covered": bool(expected),
             "recall": {},
