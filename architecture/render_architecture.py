@@ -242,8 +242,8 @@ def diagram_overview():
             "JWT 逐路由校验：Depends(get_current_user)",
             "探针 /health　/ready（数据库 + 本体）　指标 /metrics"],
            "api", title_size=13.5, body_size=10.8)
-    c.card(780, 276, 1420, 392, "13 个路由分组",
-           ["/conversations　/feedback　/prompts", "/ontology-packages　/ontology",
+    c.card(780, 276, 1420, 392, "12 个路由分组",
+           ["/conversations　/prompts", "/ontology-packages　/ontology",
             "/evaluations　/execute　/sql", "/auth /users /roles /permissions　/audit-logs"],
            "api", title_size=13.5, body_size=10.8)
     c.arrow([(700, 334), (780, 334)], label="路由", label_at=(740, 334))
@@ -309,7 +309,7 @@ def diagram_overview():
     # 旁路
     c.band(40, 1158, 1440, 1206, "", "#79BFC6",
            note="旁路能力：审计 audit/（中间件 + 业务事件 → audit_logs）　·　评测 evaluation/（线程内直调同一智能体，六维结构比较）"
-                "　·　监控 /metrics（Prometheus）　·　反馈 message_feedback")
+                "　·　监控 /metrics（Prometheus）")
 
     c.footer("说明：执行通道只接受单条只读查询；对话链路生成的取数程序（CTAS）仅生成、不执行。")
     c.save("01-overview.png")
