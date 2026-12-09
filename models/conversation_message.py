@@ -12,7 +12,6 @@ from models.base import Base
 
 if TYPE_CHECKING:
     from models.conversation import Conversation
-    from models.message_feedback import MessageFeedback
 
 
 class ConversationMessage(Base):
@@ -36,9 +35,3 @@ class ConversationMessage(Base):
     )
 
     conversation: Mapped[Conversation] = relationship(back_populates="messages")
-    feedback: Mapped[MessageFeedback | None] = relationship(
-        back_populates="message",
-        uselist=False,
-        cascade="all, delete-orphan",
-        single_parent=True,
-    )

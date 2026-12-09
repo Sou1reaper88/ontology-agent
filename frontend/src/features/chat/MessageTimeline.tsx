@@ -4,15 +4,16 @@ import {
   EditOutlined,
   PlayCircleOutlined,
 } from "@ant-design/icons";
-import { Button, Input, Skeleton, Space } from "antd";
+import { Button, Collapse, Input, Skeleton, Space } from "antd";
 import { OntologyComparison } from "../../components/OntologyComparison";
 import {
   getAssistantContent,
+  getInferenceEvidenceBlocks,
   getSqlPresentation,
+  splitInferenceEvidenceBlocks,
 } from "./messagePresentation";
 import { TraceSteps } from "./TraceSteps";
 import { FeedbackIdentifier } from "./FeedbackIdentifier";
-import { MessageFeedbackControls } from "./MessageFeedbackControls";
 import type { ChatMessage, EditingSql } from "./types";
 import "./chat-components.css";
 
@@ -79,6 +80,9 @@ export function MessageTimeline({
           const isAuthoredQuery = message.program?.mode === "authored_query";
           const isAuthoredDraft = message.program?.mode === "authored_draft";
           const inferenceEvidence = message.program?.inference_evidence;
+          const evidenceBlocks = getInferenceEvidenceBlocks(inferenceEvidence);
+          const { reasons: evidenceReasons, details: evidenceDetails } =
+            splitInferenceEvidenceBlocks(evidenceBlocks);
 
           return (
             <article
@@ -161,37 +165,47 @@ export function MessageTimeline({
                       </div>
                     </header>
                   ) : null}
-                  {(isInferredProgram || isAuthoredProgram) && inferenceEvidence ? (
-                    <section className="inference-evidence" aria-label="候选推断依据">
-                      <div>
-                        <strong>为什么这样生成</strong>
-                        <ul>
-                          {inferenceEvidence.reasons.map((item) => (
-                            <li key={item}>{item}</li>
+                  {(isInferredProgram || isAuthoredProgram) && evidenceBlocks.length ? (
+                    <>
+                      {evidenceReasons ? (
+                        <Collapse
+                          ghost
+                          size="small"
+                          className="evidence-collapse"
+                          items={[
+                            {
+                              key: "reasons",
+                              label: (
+                                <span className="evidence-collapse-label">
+                                  为什么这样生成 · {evidenceReasons.items.length} 条
+                                </span>
+                              ),
+                              children: (
+                                <ul className="evidence-reasons">
+                                  {evidenceReasons.items.map((item) => (
+                                    <li key={item}>{item}</li>
+                                  ))}
+                                </ul>
+                              ),
+                            },
+                          ]}
+                        />
+                      ) : null}
+                      {evidenceDetails.length ? (
+                        <section className="inference-evidence" aria-label="候选推断补充">
+                          {evidenceDetails.map((block) => (
+                            <div key={block.key}>
+                              <strong>{block.title}</strong>
+                              <ul>
+                                {block.items.map((item) => (
+                                  <li key={item}>{item}</li>
+                                ))}
+                              </ul>
+                            </div>
                           ))}
-                        </ul>
-                      </div>
-                      {inferenceEvidence.unresolved_items.length ? (
-                        <div>
-                          <strong>尚未确认</strong>
-                          <ul>
-                            {inferenceEvidence.unresolved_items.map((item) => (
-                              <li key={item}>{item}</li>
-                            ))}
-                          </ul>
-                        </div>
+                        </section>
                       ) : null}
-                      {inferenceEvidence.ontology_suggestions.length ? (
-                        <div>
-                          <strong>如何补充本体</strong>
-                          <ul>
-                            {inferenceEvidence.ontology_suggestions.map((item) => (
-                              <li key={item}>{item}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      ) : null}
-                    </section>
+                    </>
                   ) : null}
                   {isEditing ? (
                     <>
@@ -241,8 +255,6 @@ export function MessageTimeline({
               ) : null}
 
               <div className="assistant-actions">
-                <FeedbackIdentifier conversationId={conversationId} messageId={message.id} />
-                <MessageFeedbackControls message={message} />
                 {message.query_id && sqlPresentation.allowExecute ? (
                   <Button
                     size="small"
@@ -265,6 +277,7 @@ export function MessageTimeline({
                     复制 SQL
                   </Button>
                 ) : null}
+                <FeedbackIdentifier conversationId={conversationId} messageId={message.id} />
               </div>
             </article>
           );

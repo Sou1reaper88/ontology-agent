@@ -1,5 +1,9 @@
 # Conversation Feedback Retention Implementation Plan
 
+> **状态：功能已下线（2026-12-05）。** 聊天里的「结果正确 / 需要修改」按钮、`/feedback` 接口、
+> `MessageFeedback` 模型与工作台「反馈记录」阶段均已移除；本文档仅作历史记录。
+> 数据库表 `message_feedback` 仍保留在库中，未附带 drop 迁移。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add durable per-message SQL feedback, a maintainer review panel, and remove the non-editable automatic-period UI while preserving backend period inference.

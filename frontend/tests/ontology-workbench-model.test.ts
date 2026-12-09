@@ -4,10 +4,7 @@ import {
   workbenchStageSummary,
 } from "../src/features/ontology-package/workbenchModel";
 import { diagnosticDestination } from "../src/features/ontology-package/diagnosticRouting";
-import {
-  canOpenFeedbackConversation,
-  isLatestRequest,
-} from "../src/features/ontology-package/requestSequence";
+import { isLatestRequest } from "../src/features/ontology-package/requestSequence";
 
 const overview = {
   counts: {
@@ -33,15 +30,12 @@ if (initialWorkbenchStage(3) !== "objects") {
 }
 
 const stageOrder = WORKBENCH_STAGES.map((stage) => stage.key).join(",");
-if (stageOrder !== "import,objects,relations,feedback,diagnostics,versions") {
+if (stageOrder !== "import,objects,relations,diagnostics,versions") {
   throw new Error(`unexpected stage order: ${stageOrder}`);
 }
 
 if (workbenchStageSummary("objects", overview, 5) !== "3 个对象 · 24 个字段") {
   throw new Error("objects summary must use asset counts");
-}
-if (workbenchStageSummary("feedback", overview, 5) !== "人工复盘 SQL 与口径") {
-  throw new Error("feedback stage must describe manual review");
 }
 if (workbenchStageSummary("diagnostics", overview, 5) !== "1 个错误 · 1 项待确认") {
   throw new Error("diagnostics summary must group severity counts");
@@ -60,14 +54,8 @@ if (diagnosticDestination(["relation-1"], ["relation-1"]) !== "relations") {
 const firstRequest = 1;
 const secondRequest = 2;
 if (isLatestRequest(firstRequest, secondRequest)) {
-  throw new Error("an older feedback request must not commit state");
+  throw new Error("an older request must not commit state");
 }
 if (!isLatestRequest(secondRequest, secondRequest)) {
-  throw new Error("the latest feedback request must be allowed to commit state");
-}
-if (!canOpenFeedbackConversation("admin", "admin")) {
-  throw new Error("feedback owners must be able to open their conversation");
-}
-if (canOpenFeedbackConversation("analyst", "admin")) {
-  throw new Error("maintainers must not open another user's full conversation");
+  throw new Error("the latest request must be allowed to commit state");
 }

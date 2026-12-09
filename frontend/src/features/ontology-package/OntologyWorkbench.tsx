@@ -3,7 +3,6 @@ import { Button, Empty, Spin, message } from "antd";
 import { useSearchParams } from "react-router-dom";
 import { apiErrorMessage, fetchVersions, fetchWorkspaceOverview } from "./api";
 import DiagnosticsPanel from "./DiagnosticsPanel";
-import FeedbackPanel from "./FeedbackPanel";
 import ImportPanel from "./ImportPanel";
 import ObjectDetailPanel from "./ObjectDetailPanel";
 import ObjectPanel from "./ObjectPanel";
@@ -111,7 +110,6 @@ export default function OntologyWorkbench({ workspaceId }: OntologyWorkbenchProp
         onConflict={handleConflict}
       />
     ),
-    feedback: <FeedbackPanel />,
     diagnostics: (
       <DiagnosticsPanel
         workspaceId={workspaceId}

@@ -42,3 +42,6 @@ frontend/dist/
 # 鏈湴鎺㈡祴涓庡鍑轰骇鐗╋紙鐪熷疄妯″瀷璺戞壒銆丣SON 瀵煎嚭绛夛級
 artifacts/
 
+
+# Codex 本地产物
+.codex-artifacts/
